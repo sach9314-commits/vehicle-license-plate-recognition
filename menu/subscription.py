@@ -52,6 +52,8 @@ SUBSCRIPTION_STATUSES = {
     "expired",
     "paused",
 }
+SUBSCRIPTION_STATUS_CACHE_SECONDS = 2
+_subscription_status_cache: dict[str, float] = {}
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
@@ -92,7 +94,7 @@ PAYWALL_HTML = """<!doctype html>
     const setMessage = text => { message.textContent = text; };
 
     async function readStatus() {
-      const response = await fetch('/api/subscription/status');
+      const response = await fetch('/api/subscription/status', { cache: 'no-store' });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || 'Unable to check subscription status.');
       return data;
@@ -185,6 +187,8 @@ PAYWALL_HTML = """<!doctype html>
         window.location.assign(destination);
       } else if (status.demo) {
         setMessage('Judge demo access is active; no payment was taken. Subscribe opens real checkout.');
+      } else if (status.cancel_at_cycle_end) {
+        setMessage('Your subscription is cancelled and access is no longer active.');
       } else if (status.active) {
         setMessage('Your subscription is active. No further payment is due.');
       }
@@ -314,12 +318,59 @@ def is_subscription_active(request: Request) -> bool:
     browser_ref = _browser_ref_from_cookie(request)
     if browser_ref:
         subscription = _subscription_for_browser(browser_ref)
-        if subscription and subscription["status"] == "active":
+        if (
+            subscription
+            and subscription["status"] == "active"
+            and not subscription["cancel_at_cycle_end"]
+        ):
             return True
     return is_demo_access(request)
 
 
+async def refresh_subscription_from_razorpay(request: Request) -> None:
+    """Refresh this browser's subscription before granting paid access."""
+    if not os.getenv("RAZORPAY_KEY_ID") or not os.getenv("RAZORPAY_KEY_SECRET"):
+        return
+    browser_ref = _browser_ref_from_cookie(request)
+    if not browser_ref:
+        return
+    subscription = _subscription_for_browser(browser_ref)
+    if not subscription or subscription["status"] in {
+        "cancelled",
+        "completed",
+        "expired",
+    }:
+        return
+
+    subscription_id = subscription["razorpay_subscription_id"]
+    cached = _subscription_status_cache.get(subscription_id)
+    if cached and time.monotonic() - cached < SUBSCRIPTION_STATUS_CACHE_SECONDS:
+        return
+
+    remote = await run_in_threadpool(
+        _razorpay_request,
+        "GET",
+        f"/subscriptions/{quote(subscription_id, safe='')}",
+    )
+    status = remote.get("status")
+    if status not in SUBSCRIPTION_STATUSES:
+        raise HTTPException(
+            status_code=502,
+            detail="Razorpay returned an unknown subscription status.",
+        )
+    cancel_at_cycle_end = bool(
+        remote.get("cancel_at_cycle_end", subscription["cancel_at_cycle_end"])
+    )
+    _update_subscription_status(
+        subscription_id,
+        status,
+        cancel_at_cycle_end if status == "active" else False,
+    )
+    _subscription_status_cache[subscription_id] = time.monotonic()
+
+
 async def require_tracking_subscription(request: Request) -> None:
+    await refresh_subscription_from_razorpay(request)
     if not is_subscription_active(request):
         raise HTTPException(
             status_code=402,
@@ -423,16 +474,33 @@ def _store_subscription(browser_ref: str, subscription_id: str, status: str) -> 
         )
 
 
-def _update_subscription_status(subscription_id: str, status: str) -> None:
+def _update_subscription_status(
+    subscription_id: str,
+    status: str,
+    cancel_at_cycle_end: bool | None = None,
+) -> None:
+    _subscription_status_cache.pop(subscription_id, None)
     with closing(_database_connection()) as connection, connection:
-        connection.execute(
-            """
-            UPDATE subscriptions
-            SET status = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE razorpay_subscription_id = ?
-            """,
-            (status, subscription_id),
-        )
+        if cancel_at_cycle_end is None:
+            connection.execute(
+                """
+                UPDATE subscriptions
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE razorpay_subscription_id = ?
+                  AND NOT (status = 'cancelled' AND ? = 'active')
+                """,
+                (status, subscription_id, status),
+            )
+        else:
+            connection.execute(
+                """
+                UPDATE subscriptions
+                SET status = ?, cancel_at_cycle_end = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE razorpay_subscription_id = ?
+                  AND NOT (status = 'cancelled' AND ? = 'active')
+                """,
+                (status, int(cancel_at_cycle_end), subscription_id, status),
+            )
 
 
 def _subscription_is_registered(subscription_id: str) -> bool:
@@ -458,13 +526,20 @@ def _mark_cancel_at_cycle_end(subscription_id: str) -> None:
 @router.get("/api/subscription/status")
 async def subscription_status(request: Request, response: Response):
     browser_ref = _browser_ref(request, response)
+    await refresh_subscription_from_razorpay(request)
     subscription = _subscription_for_browser(browser_ref)
-    has_paid_subscription = bool(subscription and subscription["status"] == "active")
+    has_paid_subscription = bool(
+        subscription
+        and subscription["status"] == "active"
+        and not subscription["cancel_at_cycle_end"]
+    )
     demo = is_demo_access(request) and not has_paid_subscription
     if has_paid_subscription:
         status = subscription["status"]
     elif demo:
         status = "demo"
+    elif subscription and subscription["cancel_at_cycle_end"]:
+        status = "cancelled"
     else:
         status = subscription["status"] if subscription else "inactive"
     return {
@@ -577,7 +652,11 @@ async def verify_checkout(
     )
     remote_status = remote.get("status")
     if remote_status == "active":
-        _update_subscription_status(payload.razorpay_subscription_id, "active")
+        _update_subscription_status(
+            payload.razorpay_subscription_id,
+            "active",
+            bool(remote.get("cancel_at_cycle_end")),
+        )
     elif remote_status in {"authenticated", "pending"}:
         _update_subscription_status(payload.razorpay_subscription_id, remote_status)
     elif remote_status in {"cancelled", "completed", "expired", "halted"}:
@@ -632,7 +711,11 @@ async def razorpay_webhook(request: Request):
             status_code=502,
             detail="Razorpay returned an unknown subscription status.",
         )
-    _update_subscription_status(subscription_id, status)
+    _update_subscription_status(
+        subscription_id,
+        status,
+        bool(remote.get("cancel_at_cycle_end")),
+    )
     return {"received": True}
 
 
@@ -641,17 +724,30 @@ async def cancel_subscription(request: Request):
     browser_ref = _browser_ref_from_cookie(request)
     if not browser_ref:
         raise HTTPException(status_code=401, detail="Subscription session is missing.")
+    await refresh_subscription_from_razorpay(request)
     subscription = _subscription_for_browser(browser_ref)
-    if not subscription or subscription["status"] != "active":
+    if not subscription:
         raise HTTPException(status_code=404, detail="No active subscription was found.")
-    result = await run_in_threadpool(
+    if subscription["status"] != "active" or subscription["cancel_at_cycle_end"]:
+        if (
+            subscription["status"] in {"cancelled", "completed", "expired"}
+            or subscription["cancel_at_cycle_end"]
+        ):
+            return {
+                "status": "cancelled",
+                "cancel_at_cycle_end": bool(subscription["cancel_at_cycle_end"]),
+            }
+        raise HTTPException(status_code=404, detail="No active subscription was found.")
+    await run_in_threadpool(
         _razorpay_request,
         "POST",
         f"/subscriptions/{quote(subscription['razorpay_subscription_id'], safe='')}/cancel",
-        {"cancel_at_cycle_end": True},
+        {"cancel_at_cycle_end": False},
     )
-    _mark_cancel_at_cycle_end(subscription["razorpay_subscription_id"])
-    return {"status": result.get("status", "active"), "cancel_at_cycle_end": True}
+    _update_subscription_status(
+        subscription["razorpay_subscription_id"], "cancelled", False
+    )
+    return {"status": "cancelled", "cancel_at_cycle_end": False}
 
 
 def _render_paywall() -> HTMLResponse:

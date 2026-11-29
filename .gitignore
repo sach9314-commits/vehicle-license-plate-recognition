@@ -10,3 +10,12 @@ cloudflared.exe
 .DS_Store
 menu/owner_details.csv
 menu/ANPR/vehicle_data.csv
+run.sh
+.venv/
+venv/
+__pycache__/
+*.sqlite3
+cloudflared.exe
+cloudflared
+cloudflared.tgz
+*.sqlite3.bak

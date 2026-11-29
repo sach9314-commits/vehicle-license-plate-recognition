@@ -294,9 +294,13 @@
         let searchTimer;
 
         async function refreshSubscriptionStatus() {
-            const response = await fetch('/api/subscription/status');
+            const response = await fetch('/api/subscription/status', { cache: 'no-store' });
             const data = await response.json();
             if (!response.ok) throw new Error(data.detail || 'Unable to load subscription status.');
+            if (!data.active) {
+                window.location.replace('/subscription/?next=%2Ftracking%2F');
+                return;
+            }
             demoAccessIndicator.hidden = !data.demo;
             cancelSubscriptionButton.hidden = !data.active || data.demo || data.cancel_at_cycle_end;
             if (data.cancel_at_cycle_end) {
@@ -307,13 +311,14 @@
         }
 
         cancelSubscriptionButton.addEventListener('click', async () => {
-            if (!window.confirm('Cancel renewal at the end of the current billing period?')) return;
+            if (!window.confirm('Cancel your subscription now? Access will end immediately.')) return;
             cancelSubscriptionButton.disabled = true;
             try {
                 const response = await fetch('/api/subscription/cancel', { method: 'POST' });
                 const data = await response.json();
-                if (!response.ok) throw new Error(data.detail || 'Unable to cancel renewal.');
-                cancelSubscriptionButton.textContent = 'Renewal cancelled';
+                if (!response.ok) throw new Error(data.detail || 'Unable to cancel subscription.');
+                cancelSubscriptionButton.textContent = 'Subscription cancelled';
+                window.location.href = '/subscription/?next=%2Ftracking%2F';
             } catch (error) {
                 cancelSubscriptionButton.disabled = false;
                 plateUploadStatus.textContent = error.message;
@@ -325,6 +330,11 @@
             plateUploadStatus.textContent = error.message;
             plateUploadStatus.className = 'plate-upload-status is-error';
         });
+        window.setInterval(() => {
+            refreshSubscriptionStatus().catch(() => {
+                window.location.replace('/subscription/?next=%2Ftracking%2F');
+            });
+        }, 5000);
 
         const toInputDateTime = value => value ? value.slice(0, 16) : '';
         const sightingText = sighting => {

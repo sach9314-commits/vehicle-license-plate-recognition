@@ -40,7 +40,7 @@ class TrafficSubscriptionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 303)
         self.assertEqual(
             response.headers["location"],
-            "/tracking/?next=%2Ftraffic%2F",
+            "/subscription/?next=%2Ftraffic%2F",
         )
 
     def test_active_subscription_reaches_traffic(self):
@@ -70,7 +70,7 @@ class TrafficSubscriptionTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 402)
-        self.assertIn(b"/tracking/?next=%2Ftraffic%2F", response.body)
+        self.assertIn(b"/subscription/?next=%2Ftraffic%2F", response.body)
 
 
 if __name__ == "__main__":

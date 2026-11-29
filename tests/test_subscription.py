@@ -103,6 +103,76 @@ class SubscriptionTests(unittest.TestCase):
             asyncio.run(subscription.require_tracking_subscription(self.browser_request))
         self.assertEqual(error.exception.status_code, 402)
 
+    def test_cancel_subscription_cancels_immediately(self):
+        subscription._store_subscription(self.browser_ref, "sub_test", "active")
+        with patch.object(
+            subscription,
+            "_razorpay_request",
+            return_value={"status": "cancelled"},
+        ) as razorpay_request:
+            result = asyncio.run(
+                subscription.cancel_subscription(self.browser_request)
+            )
+
+        razorpay_request.assert_called_once_with(
+            "POST",
+            "/subscriptions/sub_test/cancel",
+            {"cancel_at_cycle_end": False},
+        )
+        self.assertEqual(
+            result,
+            {"status": "cancelled", "cancel_at_cycle_end": False},
+        )
+        self.assertFalse(subscription.is_subscription_active(self.browser_request))
+        status = asyncio.run(
+            subscription.subscription_status(self.browser_request, Response())
+        )
+        self.assertEqual(status["status"], "cancelled")
+
+    def test_razorpay_dashboard_cancellation_revokes_tracking_access(self):
+        subscription._store_subscription(self.browser_ref, "sub_test", "active")
+        with patch.dict(
+            os.environ,
+            {"RAZORPAY_KEY_ID": "rzp_test_key", "RAZORPAY_KEY_SECRET": "test-secret"},
+        ), patch.object(
+            subscription,
+            "_razorpay_request",
+            return_value={"status": "cancelled"},
+        ) as razorpay_request:
+            with self.assertRaises(HTTPException) as error:
+                asyncio.run(
+                    subscription.require_tracking_subscription(self.browser_request)
+                )
+
+        self.assertEqual(error.exception.status_code, 402)
+        razorpay_request.assert_called_once_with(
+            "GET", "/subscriptions/sub_test"
+        )
+        self.assertFalse(subscription.is_subscription_active(self.browser_request))
+
+    def test_cancel_endpoint_succeeds_when_dashboard_already_cancelled(self):
+        subscription._store_subscription(self.browser_ref, "sub_test", "active")
+        with patch.dict(
+            os.environ,
+            {"RAZORPAY_KEY_ID": "rzp_test_key", "RAZORPAY_KEY_SECRET": "test-secret"},
+        ), patch.object(
+            subscription,
+            "_razorpay_request",
+            return_value={"status": "cancelled"},
+        ) as razorpay_request:
+            result = asyncio.run(
+                subscription.cancel_subscription(self.browser_request)
+            )
+
+        razorpay_request.assert_called_once_with(
+            "GET", "/subscriptions/sub_test"
+        )
+        self.assertEqual(
+            result,
+            {"status": "cancelled", "cancel_at_cycle_end": False},
+        )
+        self.assertFalse(subscription.is_subscription_active(self.browser_request))
+
     def test_invalid_webhook_signature_is_rejected(self):
         body = json.dumps(
             {

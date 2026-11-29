@@ -25,6 +25,7 @@ if str(PROJECT_DIR) not in sys.path:
 
 from menu.subscription import (
     is_subscription_active,
+    refresh_subscription_from_razorpay,
     require_tracking_subscription,
     router as subscription_router,
 )
@@ -58,18 +59,21 @@ app.include_router(subscription_router)
 
 @app.middleware("http")
 async def require_subscription_for_traffic(request: Request, call_next):
-    if request.url.path == "/traffic" or request.url.path.startswith("/traffic/"):
+    path = request.url.path
+    wants_html = "text/html" in request.headers.get("accept", "")
+    is_traffic = path == "/traffic" or path.startswith("/traffic/")
+    is_tracking_page = wants_html and (path == "/tracking" or path.startswith("/tracking/"))
+    if is_traffic or is_tracking_page:
+        next_url = "%2Ftraffic%2F" if is_traffic else "%2Ftracking%2F"
+        await refresh_subscription_from_razorpay(request)
         if not is_subscription_active(request):
-            if "text/html" in request.headers.get("accept", ""):
-                return RedirectResponse(
-                    "/tracking/?next=%2Ftraffic%2F",
-                    status_code=303,
-                )
+            if wants_html:
+                return RedirectResponse(f"/subscription/?next={next_url}", status_code=303)
             return JSONResponse(
                 status_code=402,
                 content={
                     "detail": "An active ₹99/month subscription is required for Tracking / OCR and Traffic.",
-                    "subscription_url": "/tracking/?next=%2Ftraffic%2F",
+                    "subscription_url": f"/subscription/?next={next_url}",
                 },
             )
     return await call_next(request)
